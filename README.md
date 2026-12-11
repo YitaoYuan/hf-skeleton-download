@@ -6,8 +6,8 @@ and uses only the standard library. The destination filesystem must support
 `O_DIRECT`.
 
 ```bash
-./hf_skeleton_download.py Qwen/Qwen3-4B --local-dir ./Qwen3-4B
-./hf_skeleton_download.py Qwen/Qwen3-4B --local-dir ./Qwen3-4B --fill 0xff
+./hf_skeleton_download Qwen/Qwen3-4B --local-dir ./Qwen3-4B
+./hf_skeleton_download Qwen/Qwen3-4B --local-dir ./Qwen3-4B --fill 0xff
 ```
 
 The command downloads every repository file by default. Files other than
@@ -28,10 +28,10 @@ Numeric `0` explicitly writes zero bytes. Changing fill modes regenerates the
 safetensors files. Byte `0xff` may represent NaNs for floating-point tensors.
 
 ```bash
-./hf_skeleton_download.py owner/model --fill ftruncate
-./hf_skeleton_download.py owner/model --fill fallocate
-./hf_skeleton_download.py owner/model --fill 0
-./hf_skeleton_download.py owner/model --fill 0xff
+./hf_skeleton_download owner/model --fill ftruncate
+./hf_skeleton_download owner/model --fill fallocate
+./hf_skeleton_download owner/model --fill 0
+./hf_skeleton_download owner/model --fill 0xff
 ```
 
 ## Direct writes and concurrency
@@ -54,7 +54,7 @@ files and ordinary files are excluded from this division. Each file uses at
 most its assigned number of workers, and buffers are reused across writes.
 
 ```bash
-./hf_skeleton_download.py owner/model --fill 0xff --io-depth 64 --local-dir ./model
+./hf_skeleton_download owner/model --fill 0xff --io-depth 64 --local-dir ./model
 ```
 
 `ftruncate` and `fallocate` perform an aligned header write followed by their
@@ -67,30 +67,38 @@ Arguments follow the model-download subset of `hf download`.
 
 ```bash
 # Download specific files.
-./hf_skeleton_download.py Qwen/Qwen3-4B config.json model.safetensors.index.json
+./hf_skeleton_download Qwen/Qwen3-4B config.json model.safetensors.index.json
 
 # Filter repository paths using quoted glob patterns.
-./hf_skeleton_download.py Qwen/Qwen3-4B --include '*.safetensors' '*.json'
+./hf_skeleton_download Qwen/Qwen3-4B --include '*.safetensors' '*.json'
 
 # Ordinary .bin weights would otherwise be downloaded in full.
-./hf_skeleton_download.py owner/model --exclude '*.bin' '*.h5'
+./hf_skeleton_download owner/model --exclude '*.bin' '*.h5'
 
 # Resolve a branch, tag or commit to a fixed snapshot.
-./hf_skeleton_download.py owner/model --revision my-tag --local-dir ./model
+./hf_skeleton_download owner/model --revision my-tag --local-dir ./model
 ```
 
 Without `--local-dir`, the destination is `./<model-name>`. All files in a run are
 resolved against the same commit. Progress goes to stderr and the final directory
 path goes to stdout.
 
+Interactive terminals show one progress bar per file with bytes, percentage and
+status. Safetensors progress counts logical bytes generated after successful
+writes or allocation; ordinary files count downloaded bytes. Retries reset the
+affected bar. Cached files show 100%. When the list exceeds the terminal height,
+the live display prioritizes active files and prints all results at the end.
+Redirected output emits one final progress line per file, without terminal
+control sequences.
+
 Use `HF_TOKEN`, a token saved by `hf auth login`, or `--token` for private or gated
 repositories. `HF_HOME` and `HF_TOKEN_PATH` are honored. Mirrors can be selected
 with `HF_ENDPOINT` or `--endpoint`.
 
 ```bash
-HF_ENDPOINT=https://hf-mirror.com ./hf_skeleton_download.py Qwen/Qwen3-4B --local-dir ./Qwen3-4B
+HF_ENDPOINT=https://hf-mirror.com ./hf_skeleton_download Qwen/Qwen3-4B --local-dir ./Qwen3-4B
 # Equivalent explicit option:
-./hf_skeleton_download.py Qwen/Qwen3-4B --endpoint https://hf-mirror.com --local-dir ./Qwen3-4B
+./hf_skeleton_download Qwen/Qwen3-4B --endpoint https://hf-mirror.com --local-dir ./Qwen3-4B
 ```
 
 Completed files are tracked in `.cache/hf-skeleton-download/state.json` inside

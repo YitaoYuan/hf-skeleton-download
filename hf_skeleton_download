@@ -4,6 +4,7 @@
 import argparse
 from concurrent.futures import CancelledError, ThreadPoolExecutor, as_completed
 import ctypes
+from dataclasses import dataclass
 import errno
 import fnmatch
 import http.client
@@ -12,7 +13,6 @@ import mmap
 import os
 from pathlib import Path, PurePosixPath
 import re
-import shutil
 import struct
 import sys
 import tempfile
@@ -25,6 +25,118 @@ import urllib.request
 
 BLOCK_SIZE = 8 << 20
 MAX_HEADER_SIZE = 100_000_000  # safetensors' header-size limit
+
+
+def format_bytes(value):
+    for unit in ("B", "KiB", "MiB", "GiB", "TiB"):
+        if value < 1024 or unit == "TiB":
+            return f"{value:.2f}{unit}" if unit != "B" else f"{value}B"
+        value /= 1024
+
+
+@dataclass
+class FileProgress:
+    filename: str
+    total: int = None
+    written: int = 0
+    status: str = "queued"
+
+
+class Progress:
+    finished_states = {"done", "cached", "failed", "cancelled"}
+
+    def __init__(self, entries):
+        self.files = {name: FileProgress(name, size) for name, size in entries}
+        self.lock = threading.Lock()
+        self.stream = sys.stderr
+        self.interactive = self.stream.isatty() and os.environ.get("TERM") != "dumb"
+        self.drawn_lines = 0
+        self.last_refresh = 0
+        self.reported_files = 0
+
+    def __enter__(self):
+        self.render(force=True)
+        return self
+
+    def __exit__(self, error_type, error, traceback):
+        with self.lock:
+            if error_type is not None:
+                for record in self.files.values():
+                    if record.status not in self.finished_states:
+                        record.status = "cancelled"
+                        if not self.interactive:
+                            self.report(record)
+            self.render(force=True, final=True)
+
+    def update(self, filename, *, increment=0, total=None, written=None, status=None, reset=False):
+        with self.lock:
+            record = self.files[filename]
+            previous_status = record.status
+            if reset:
+                record.written = 0
+            if total is not None:
+                record.total = total
+            if written is not None:
+                record.written = written
+            record.written += increment
+            if status is not None:
+                record.status = status
+            finished = record.status in self.finished_states and record.status != previous_status
+            if finished and not self.interactive:
+                self.report(record)
+            self.render(force=finished)
+
+    def line(self, index, record, width):
+        total = format_bytes(record.total) if record.total is not None else "?"
+        if record.total:
+            ratio = min(record.written / record.total, 1)
+        else:
+            ratio = 1 if record.status in ("done", "cached") else 0
+        bar_width = min(20, max(5, width // 8))
+        filled = int(ratio * bar_width)
+        bar = "#" * filled + "-" * (bar_width - filled)
+        if record.status == "cached":
+            action = "skip"
+        else:
+            action = "build" if record.filename.endswith(".safetensors") else "download"
+        prefix = f"[{index}/{len(self.files)}] {action} "
+        status = "" if record.status == "cached" else f" {record.status}"
+        suffix = f" [{bar}] {ratio:4.0%} {format_bytes(record.written)}/{total}{status}"
+        # Escape control characters and keep terminal width predictable.
+        name = record.filename.encode("unicode_escape").decode("ascii")
+        available = max(1, width - len(prefix) - len(suffix))
+        if len(name) > available:
+            name = "..." + name[-max(1, available - 3):]
+        return (prefix + name + suffix)[:width]
+
+    def report(self, record):
+        self.reported_files += 1
+        print(self.line(self.reported_files, record, 240), file=self.stream, flush=True)
+
+    def render(self, *, force=False, final=False):
+        if not self.interactive:
+            return
+        now = time.monotonic()
+        if not force and now - self.last_refresh < 0.1:
+            return
+        self.last_refresh = now
+        try:
+            width, height = os.get_terminal_size(self.stream.fileno())
+        except OSError:
+            width, height = 100, 24
+        records = list(enumerate(self.files.values(), 1))
+        if not final and len(records) > height - 2:
+            records.sort(key=lambda item: (item[1].status in self.finished_states, item[1].status == "queued"))
+            records = records[:max(1, height - 2)]
+        lines = [self.line(index, record, max(1, width - 1)) for index, record in records]
+        output = f"\x1b[{self.drawn_lines}A" if self.drawn_lines else ""
+        for index in range(max(self.drawn_lines, len(lines))):
+            output += "\r\x1b[2K" + (lines[index] if index < len(lines) else "") + "\n"
+        if self.drawn_lines > len(lines):
+            output += f"\x1b[{self.drawn_lines - len(lines)}A"
+        self.stream.write(output)
+        self.stream.flush()
+        self.drawn_lines = len(lines)
 
 
 def parse_fill(value):
@@ -143,7 +255,7 @@ def fallocate(fd, offset, length):
         raise OSError(error, os.strerror(error))
 
 
-def write_skeleton(client, url, output, expected_size, fill, io_depth, stop):
+def write_skeleton(client, url, output, expected_size, fill, io_depth, stop, update):
     prefix, total = client.read_range(url, 0, 8)
     header_size = struct.unpack("<Q", prefix)[0]
     if not 2 <= header_size <= MAX_HEADER_SIZE:
@@ -170,6 +282,7 @@ def write_skeleton(client, url, output, expected_size, fill, io_depth, stop):
             raise ValueError("Safetensors data offsets do not match the remote file size")
     if stop.is_set():
         raise CancelledError()
+    update(total=file_size, status="writing")
     fd = output.fileno()
     header = prefix + raw_header
     padded_header_size = (len(header) + BLOCK_SIZE - 1) // BLOCK_SIZE * BLOCK_SIZE
@@ -182,6 +295,7 @@ def write_skeleton(client, url, output, expected_size, fill, io_depth, stop):
                 header_buffer[offset:offset + BLOCK_SIZE] = block
         header_buffer[:len(header)] = header
         pwrite_all(fd, header_buffer, 0)
+    update(increment=min(padded_header_size, file_size))
 
     if isinstance(fill, int) and file_size > padded_header_size:
         block_count = (file_size - padded_header_size + BLOCK_SIZE - 1) // BLOCK_SIZE
@@ -196,6 +310,7 @@ def write_skeleton(client, url, output, expected_size, fill, io_depth, stop):
                     if stop.is_set():
                         raise CancelledError()
                     pwrite_all(fd, payload_buffer, offset)
+                    update(increment=min(BLOCK_SIZE, file_size - offset))
 
             with ThreadPoolExecutor(max_workers=io_depth) as pool:
                 futures = [pool.submit(write_blocks, worker) for worker in range(workers)]
@@ -206,19 +321,26 @@ def write_skeleton(client, url, output, expected_size, fill, io_depth, stop):
                     stop.set()
                     raise
     elif fill == "fallocate" and file_size > padded_header_size:
+        update(status="fallocate")
         fallocate(fd, padded_header_size, file_size - padded_header_size)
     if stop.is_set():
         raise CancelledError()
     # Trim the final aligned write, or extend with holes for ftruncate mode.
+    update(status="ftruncate" if fill == "ftruncate" else "finalizing")
     os.ftruncate(fd, file_size)
+    update(written=file_size, status="finalizing")
     return file_size
 
 
-def write_original(client, url, output, expected_size):
+def write_original(client, url, output, expected_size, update):
     with client.open(url) as response:
-        shutil.copyfileobj(response, output, BLOCK_SIZE)
-        size = output.tell()
         length = response.headers.get("Content-Length")
+        if length is not None:
+            update(total=int(length))
+        while block := response.read(1 << 20):
+            output.write(block)
+            update(increment=len(block))
+        size = output.tell()
         for reported in (expected_size, int(length) if length is not None else None):
             if reported is not None and size != reported:
                 raise EOFError("Downloaded file length does not match the remote file")
@@ -261,7 +383,7 @@ def download(args):
     for filename in args.filenames:
         if filename not in siblings:
             raise ValueError(f"File does not exist in the repository: {filename}")
-    selected = sorted(name for name in (args.filenames or siblings)
+    selected = sorted(name for name in set(args.filenames or siblings)
                       if (not args.include or any(fnmatch.fnmatchcase(name, p) for p in args.include))
                       and not any(fnmatch.fnmatchcase(name, p) for p in args.exclude))
     root = Path(args.local_dir or args.repo_id.rsplit("/", 1)[-1]).expanduser().resolve()
@@ -274,15 +396,7 @@ def download(args):
     source = [client.endpoint, args.repo_id, commit]
     if state.get("source") != source:
         state = {"source": source, "files": {}}
-    reported_files = 0
-    progress_lock = threading.Lock()
-
-    def report(action, filename):
-        nonlocal reported_files
-        with progress_lock:
-            reported_files += 1
-            print(f"[{reported_files}/{len(selected)}] {action} {filename}", file=sys.stderr)
-
+    cached = []
     pending = []
     for filename in selected:
         if filename.startswith(".cache/hf-skeleton-download/"):
@@ -295,7 +409,7 @@ def download(args):
             stat = path.stat()
             if (record["fill"] == fill and record["size"] == stat.st_size
                     and record["mtime_ns"] == stat.st_mtime_ns):
-                report("cached", filename)
+                cached.append((filename, stat.st_size))
                 continue
         pending.append((filename, path, skeleton))
 
@@ -311,33 +425,48 @@ def download(args):
             raise CancelledError()
         size = siblings[filename].get("size")
         url = client.file_url(args.repo_id, commit, filename)
-        report("skeleton" if skeleton else "download", filename)
+
+        def update(**changes):
+            progress.update(filename, **changes)
 
         def write(output):
+            update(reset=True, status="header" if skeleton else "download")
             if skeleton:
-                return write_skeleton(client, url, output, size, args.fill, per_file_depth, stop)
-            return write_original(client, url, output, size)
+                return write_skeleton(client, url, output, size, args.fill, per_file_depth, stop, update)
+            return write_original(client, url, output, size, update)
 
-        size = retry(lambda: atomic_write(path, write, direct=skeleton))
+        try:
+            size = retry(lambda: atomic_write(path, write, direct=skeleton))
+        except CancelledError:
+            update(status="cancelled")
+            raise
+        except BaseException:
+            update(status="failed")
+            raise
+        update(total=size, written=size, status="done")
         return filename, {"fill": args.fill if skeleton else None, "size": size, "mtime_ns": path.stat().st_mtime_ns}
 
     # Start all pending safetensors files together. Each owns its pwrite pool.
     pending.sort(key=lambda item: not item[2])
-    with ThreadPoolExecutor(max_workers=max(1, skeleton_count)) as files:
-        futures = [files.submit(download_file, item) for item in pending]
-        try:
-            for future in as_completed(futures):
-                try:
-                    filename, record = future.result()
-                except CancelledError:
-                    continue  # Another file's failure is reported by its own future.
-                state["files"][filename] = record
-                atomic_write(state_path, lambda output: output.write(json.dumps(state).encode()))
-        except BaseException:
-            stop.set()
-            for future in futures:
-                future.cancel()
-            raise
+    entries = cached + [(name, siblings[name].get("size")) for name, _, _ in pending]
+    with Progress(entries) as progress:
+        for filename, size in cached:
+            progress.update(filename, written=size, status="cached")
+        with ThreadPoolExecutor(max_workers=max(1, skeleton_count)) as files:
+            futures = [files.submit(download_file, item) for item in pending]
+            try:
+                for future in as_completed(futures):
+                    try:
+                        filename, record = future.result()
+                    except CancelledError:
+                        continue  # Another file's failure is reported by its own future.
+                    state["files"][filename] = record
+                    atomic_write(state_path, lambda output: output.write(json.dumps(state).encode()))
+            except BaseException:
+                stop.set()
+                for future in futures:
+                    future.cancel()
+                raise
     return root
 
 
